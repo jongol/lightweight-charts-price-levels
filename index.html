@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>BTC/USD Chart</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #f5f5f5;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+        }
+
+        h1 {
+            font-family: sans-serif;
+            font-size: 14px;
+            color: #555;
+            margin-bottom: 8px;
+            letter-spacing: 1px;
+        }
+
+        #chart-container {
+            position: relative;
+            width: 900px;
+            height: 500px;
+        }
+
+        .price-level-btn {
+            position: absolute;
+            right: 0;
+            height: 26px;
+            padding: 0 10px 0 7px;
+            background: #7C3AED;
+            border: none;
+            border-radius: 13px 0 0 13px;
+            color: #fff;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            font-size: 12px;
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+            cursor: pointer;
+            user-select: none;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.12s, background 0.12s;
+            transform: translateY(-50%);
+            z-index: 10;
+            box-shadow: 0 2px 8px rgba(124, 58, 237, 0.35);
+        }
+
+        .price-level-btn:hover {
+            background: #6D28D9;
+        }
+
+        .price-level-btn.visible {
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        .price-level-btn__icon {
+            font-size: 15px;
+            line-height: 1;
+            opacity: 0.95;
+        }
+
+        .price-level-btn__price {
+            letter-spacing: 0.02em;
+        }
+
+        .drag-price-label {
+            position: absolute;
+            right: 0;
+            height: 22px;
+            padding: 0 8px;
+            background: #7C3AED;
+            color: #fff;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            font-size: 11px;
+            font-weight: 500;
+            display: none;
+            align-items: center;
+            white-space: nowrap;
+            transform: translateY(-50%);
+            border-radius: 2px 0 0 2px;
+            pointer-events: none;
+            z-index: 11;
+        }
+
+        .drag-price-label.active {
+            display: flex;
+        }
+    </style>
+</head>
+<body>
+<h1>BTC / USD</h1>
+<div id="chart-container"></div>
+<script src="https://unpkg.com/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+    // Формат цены: "82 150.35 $" — пробел как разделитель тысяч
+    function formatPrice(price) {
+        return price.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' $';
+    }
+
+    // Генерирует массив случайных OHLCV-свечей с соблюдением условий high > open/close > low
+    function generateCandlestickData(count = 150) {
+        const data = [];
+        let time = Math.floor(new Date('2026-01-01').getTime() / 1000);
+        let price = 80000;
+
+        for (let i = 0; i < count; i++) {
+            const change = (Math.random() - 0.48) * 1200; // лёгкое смещение вверх для реализма
+            const open = price;
+            const close = Math.max(1000, open + change);
+            const high = Math.max(open, close) + Math.random() * 600;
+            const low = Math.min(open, close) - Math.random() * 600;
+
+            data.push({time, open, high, low, close});
+            price = close;
+            time += 86400; // шаг 1 день в секундах
+        }
+        return data;
+    }
+
+    // ─── Плагин ─────────────────────────────────────────────────────────────────
+    // Реализует ISeriesPrimitive + ISeriesPrimitivePaneView + ISeriesPrimitivePaneRenderer
+    // в одном классе: paneViews() возвращает [this], renderer() тоже возвращает this.
+    // Прикрепляется к серии через series.attachPrimitive(plugin).
+    class PriceLevelPlugin {
+        constructor() {
+            this._lines = []; // [{ id: number, price: number }]
+            this._nextId = 0;
+            this._series = null;
+            this._requestUpdate = null;
+            this._paneWidth = 0;  // ширина pane в CSS-пикселях, кешируется в draw()
+            this._previewPrice = null;
+        }
+
+        // ISeriesPrimitive
+        attached({series, requestUpdate}) {
+            this._series = series;
+            this._requestUpdate = requestUpdate;
+        }
+
+        detached() {
+            this._series = null;
+            this._requestUpdate = null;
+        }
+
+        paneViews() {
+            return [this];
+        }
+
+        // ISeriesPrimitivePaneView
+        renderer() {
+            return this;
+        }
+
+        zOrder() {
+            return 'top';
+        }
+
+        // ISeriesPrimitivePaneRenderer
+        draw(target) {
+            // Сохраняем ширину pane в CSS-пикселях для hit-тестирования
+            target.useMediaCoordinateSpace(({mediaSize}) => {
+                this._paneWidth = mediaSize.width;
+            });
+
+            if (!this._series) return;
+
+            // useBitmapCoordinateSpace даёт физические пиксели с учётом devicePixelRatio,
+            // поэтому все координаты умножаем на horizontalPixelRatio / verticalPixelRatio
+            target.useBitmapCoordinateSpace(({context: ctx, bitmapSize, horizontalPixelRatio, verticalPixelRatio}) => {
+
+                // Превью-линия: показывает уровень под курсором до клика
+                if (this._previewPrice !== null) {
+                    const logicalY = this._series.priceToCoordinate(this._previewPrice);
+                    if (logicalY != null) {
+                        const bY = Math.round(logicalY * verticalPixelRatio);
+                        ctx.save();
+                        ctx.strokeStyle = 'rgba(124, 58, 237, 0.5)';
+                        ctx.lineWidth = Math.round(1 * verticalPixelRatio);
+                        ctx.setLineDash([4 * horizontalPixelRatio, 3 * horizontalPixelRatio]);
+                        ctx.beginPath();
+                        ctx.moveTo(0, bY);
+                        ctx.lineTo(bitmapSize.width, bY);
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+                }
+
+                for (const line of this._lines) {
+                    const logicalY = this._series.priceToCoordinate(line.price);
+                    if (logicalY == null) continue;
+
+                    const bY = Math.round(logicalY * verticalPixelRatio);
+                    const dragH = Math.round(8 * verticalPixelRatio);
+
+                    // Полупрозрачная зона для захвата drag (±8px от линии)
+                    ctx.fillStyle = 'rgba(41, 98, 255, 0.10)';
+                    ctx.fillRect(0, bY - dragH, bitmapSize.width, dragH * 2);
+
+                    // Горизонтальная линия
+                    ctx.save();
+                    ctx.strokeStyle = '#2962FF';
+                    ctx.lineWidth = Math.round(1 * verticalPixelRatio);
+                    ctx.setLineDash([4 * horizontalPixelRatio, 3 * horizontalPixelRatio]);
+                    ctx.beginPath();
+                    ctx.moveTo(0, bY);
+                    ctx.lineTo(bitmapSize.width, bY);
+                    ctx.stroke();
+                    ctx.restore();
+
+                    // Кнопка удаления: красный круг с ✕
+                    const delBX = bitmapSize.width - Math.round(16 * horizontalPixelRatio);
+                    const radius = Math.round(7 * verticalPixelRatio);
+                    ctx.fillStyle = '#EF5350';
+                    ctx.beginPath();
+                    ctx.arc(delBX, bY, radius, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = '#ffffff';
+                    ctx.font = `bold ${Math.round(10 * horizontalPixelRatio)}px sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText('✕', delBX, bY);
+                }
+            });
+        }
+
+        // Возвращает стиль курсора для chart engine — вызывается библиотекой автоматически
+        hitTest(x, y) {
+            const hit = this._hitTest(x, y);
+            if (!hit) return null;
+            return {
+                cursorStyle: hit.type === 'delete' ? 'pointer' : 'ns-resize',
+                externalId: `price-level-${hit.lineId}`,
+                zOrder: 'top',
+            };
+        }
+
+        // Публичный API
+        setPreview(price) {
+            this._previewPrice = price;
+            this._requestUpdate?.();
+        }
+
+        addLine(price) {
+            this._lines.push({id: this._nextId++, price});
+            this._requestUpdate?.();
+        }
+
+        removeLine(id) {
+            this._lines = this._lines.filter(l => l.id !== id);
+            this._requestUpdate?.();
+        }
+
+        updateLine(id, price) {
+            const line = this._lines.find(l => l.id === id);
+            if (line) {
+                line.price = price;
+                this._requestUpdate?.();
+            }
+        }
+
+        // Hit-тестирование в CSS-пикселях (логические координаты pane)
+        _hitTest(x, y) {
+            if (!this._series) return null;
+            for (const line of this._lines) {
+                const lineY = this._series.priceToCoordinate(line.price);
+                if (lineY == null) continue;
+
+                // Проверяем кнопку удаления первой — у неё приоритет над drag-зоной
+                const dx = x - (this._paneWidth - 16);
+                const dy = y - lineY;
+                if (Math.sqrt(dx * dx + dy * dy) <= 12) return {type: 'delete', lineId: line.id};
+
+                if (Math.abs(y - lineY) <= 8) return {type: 'drag', lineId: line.id};
+            }
+            return null;
+        }
+    }
+
+    // ─── DOM-кнопка на шкале цены ────────────────────────────────────────────────
+    class PriceLevelButton {
+        constructor(container, chart, series, plugin) {
+            this._container = container;
+            this._chart = chart;
+            this._series = series;
+            this._plugin = plugin;
+
+            this._btn = document.createElement('div');
+            this._btn.className = 'price-level-btn';
+            this._btn.innerHTML =
+                '<span class="price-level-btn__icon">⊕</span>' +
+                '<span class="price-level-btn__price">—</span>';
+            this._priceEl = this._btn.querySelector('.price-level-btn__price');
+            container.appendChild(this._btn);
+
+            this._onMouseMove = this._onMouseMove.bind(this);
+            this._onMouseLeave = this._onMouseLeave.bind(this);
+            this._onClick = this._onClick.bind(this);
+
+            container.addEventListener('mousemove', this._onMouseMove);
+            container.addEventListener('mouseleave', this._onMouseLeave);
+            this._btn.addEventListener('click', this._onClick);
+        }
+
+        _priceScaleWidth() {
+            try {
+                return this._chart.priceScale('right').width();
+            } catch {
+                return 60;
+            }
+        }
+
+        _onMouseMove(e) {
+            const rect = this._container.getBoundingClientRect();
+            const relX = e.clientX - rect.left;
+            const relY = e.clientY - rect.top;
+            // e.offsetX/Y не используем: при наведении на дочерние элементы (кнопку)
+            // они становятся относительными к этому элементу, а не к контейнеру
+            const inPriceScale = relX >= this._container.clientWidth - this._priceScaleWidth();
+
+            if (inPriceScale) {
+                const price = this._series.coordinateToPrice(relY);
+                if (price != null) {
+                    this._priceEl.textContent = formatPrice(price);
+                    this._plugin.setPreview(price);
+                }
+                this._btn.style.top = relY + 'px';
+                this._btn.classList.add('visible');
+            } else {
+                this._btn.classList.remove('visible');
+                this._plugin.setPreview(null);
+            }
+            this._lastY = relY;
+        }
+
+        _onMouseLeave() {
+            this._btn.classList.remove('visible');
+            this._plugin.setPreview(null);
+        }
+
+        _onClick(e) {
+            e.stopPropagation();
+            const price = this._series.coordinateToPrice(this._lastY);
+            if (price != null) this._plugin.addLine(price);
+        }
+
+        destroy() {
+            this._container.removeEventListener('mousemove', this._onMouseMove);
+            this._container.removeEventListener('mouseleave', this._onMouseLeave);
+            this._btn.removeEventListener('click', this._onClick);
+            this._btn.remove();
+        }
+    }
+
+    // ─── Инициализация ───────────────────────────────────────────────────────────
+    function init() {
+        const container = document.getElementById('chart-container');
+        const chart = LightweightCharts.createChart(container, {
+            width: container.clientWidth,
+            height: container.clientHeight,
+            layout: {
+                background: {type: 'solid', color: '#ffffff'},
+                textColor: '#333',
+            },
+            grid: {
+                vertLines: {color: '#f0f0f0'},
+                horzLines: {color: '#f0f0f0'},
+            },
+            rightPriceScale: {borderColor: '#ddd'},
+            timeScale: {borderColor: '#ddd', timeVisible: true},
+        });
+
+        new ResizeObserver(() => {
+            chart.applyOptions({width: container.clientWidth, height: container.clientHeight});
+        }).observe(container);
+
+        const series = chart.addSeries(LightweightCharts.CandlestickSeries, {
+            upColor: '#26a69a',
+            downColor: '#ef5350',
+            borderVisible: false,
+            wickUpColor: '#26a69a',
+            wickDownColor: '#ef5350',
+            // Единый форматтер для шкалы цены, тултипа и кнопки +
+            priceFormat: {type: 'custom', formatter: formatPrice},
+        });
+        series.setData(generateCandlestickData(150));
+
+        const plugin = new PriceLevelPlugin();
+        series.attachPrimitive(plugin);
+        new PriceLevelButton(container, chart, series, plugin);
+
+        // Метка цены на шкале — появляется во время перетаскивания линии
+        const dragLabel = document.createElement('div');
+        dragLabel.className = 'drag-price-label';
+        container.appendChild(dragLabel);
+
+        let dragState = null; // { lineId } — активен во время перетаскивания линии
+
+        // Capture-фаза: перехватываем mousedown до того, как chart его увидит.
+        // e.stopPropagation() блокирует встроенный механизм панорамирования графика,
+        // иначе drag линии и pan chart конфликтовали бы.
+        container.addEventListener('mousedown', (e) => {
+            const rect = container.getBoundingClientRect();
+            const hit = plugin._hitTest(e.clientX - rect.left, e.clientY - rect.top);
+            if (!hit) return;
+
+            if (hit.type === 'delete') {
+                plugin.removeLine(hit.lineId);
+                e.stopPropagation();
+                return;
+            }
+
+            if (hit.type === 'drag') {
+                dragState = {lineId: hit.lineId};
+                document.body.style.cursor = 'ns-resize';
+                e.stopPropagation();
+                e.preventDefault();
+            }
+        }, true);
+
+        container.addEventListener('mousemove', (e) => {
+            if (dragState) return;
+            const hit = plugin._hitTest(e.offsetX, e.offsetY);
+            if (hit?.type === 'drag') {
+                container.style.cursor = 'ns-resize';
+                return;
+            }
+            if (hit?.type === 'delete') {
+                container.style.cursor = 'pointer';
+                return;
+            }
+            container.style.cursor = '';
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!dragState) return;
+            const rect = container.getBoundingClientRect();
+            const y = e.clientY - rect.top;
+            const price = series.coordinateToPrice(y);
+            if (price != null) {
+                plugin.updateLine(dragState.lineId, price);
+                dragLabel.textContent = formatPrice(price);
+                dragLabel.style.top = y + 'px';
+                dragLabel.style.width = chart.priceScale('right').width() + 'px';
+                dragLabel.classList.add('active');
+            }
+        });
+
+        document.addEventListener('mouseup', () => {
+            dragState = null;
+            document.body.style.cursor = '';
+            dragLabel.classList.remove('active');
+        });
+    }
+
+    document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>
